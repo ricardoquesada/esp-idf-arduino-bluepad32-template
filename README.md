@@ -105,7 +105,7 @@ To integrate your project with CLion, follow the steps in the [CLion official do
 
 #### For Windows
 
-1. Install [ESP-IDF v6.1][esp-idf-windows-installer]. For further info,
+1. Install [ESP-IDF v6.1.1][esp-idf-windows-installer]. For further info,
    read: [ESP-IDF Getting Started for Windows][esp-idf-windows-setup]
 
     * Either the Online or Offline version should work

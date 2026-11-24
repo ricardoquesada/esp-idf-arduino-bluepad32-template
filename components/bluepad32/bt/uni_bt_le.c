@@ -42,15 +42,29 @@
 
 /*
  * Execution order:
- *  uni_bt_le_on_gap_event_advertising_report()
- *      -> hog_connect()
- *  uni_sm_packet_handler()
- *  wait for SM_EVENT_REENCRYPTION_COMPLETE or SM_EVENT_PAIRING_COMPLETE
- *  uni_device_information_packet_handler()
- *  wait for GATTSERVICE_SUBEVENT_DEVICE_INFORMATION_DONE
- *  uni_hids_client_packet_handler()
- *  wait for GATTSERVICE_SUBEVENT_HID_SERVICE_CONNECTED
- *  uni_hid_device_set_ready()
+ *  1. Standard BLE HOGP (0x1812) devices:
+ *     uni_bt_le_on_gap_event_advertising_report()
+ *         -> hog_connect()
+ *     uni_bt_le_on_hci_event_le_meta() [HCI_SUBEVENT_LE_CONNECTION_COMPLETE]
+ *         -> sm_request_pairing()
+ *     uni_sm_packet_handler()
+ *         -> wait for SM_EVENT_REENCRYPTION_COMPLETE or SM_EVENT_PAIRING_COMPLETE
+ *         -> device_information_service_client_query()
+ *     uni_device_information_packet_handler()
+ *         -> wait for GATTSERVICE_SUBEVENT_DEVICE_INFORMATION_DONE
+ *         -> hids_host_connect()
+ *     uni_hids_client_packet_handler()
+ *         -> wait for GATTSERVICE_SUBEVENT_HID_SERVICE_CONNECTED
+ *         -> uni_hid_device_set_ready()
+ *
+ *  2. Custom BLE GATT devices (Switch 2 BLE and Steam Controller 2026 "Triton"):
+ *     - Switch 2 unbonded/pairing: bypasses SMP at LE_CONNECTION_COMPLETE and
+ *       enters uni_hid_parser_switch2_on_le_connected() directly.
+ *     - Switch 2 bonded reconnect & Steam Triton: complete SMP + Device
+ *       Information Service (DIS) query, then bypass hids_host_connect() inside
+ *       GATTSERVICE_SUBEVENT_DEVICE_INFORMATION_DONE and invoke
+ *       uni_hid_device_set_ready() so their parser setup() drives custom
+ *       128-bit GATT discovery and notification registration.
  */
 
 #include "bt/uni_bt_le.h"
@@ -68,6 +82,8 @@
 #include "bt/uni_bt_conn.h"
 #include "bt/uni_bt_defines.h"
 #include "parser/uni_hid_parser.h"
+#include "parser/uni_hid_parser_steam_triton.h"
+#include "parser/uni_hid_parser_switch2.h"
 #include "uni_common.h"
 #include "uni_config.h"
 #include "uni_hid_device.h"
@@ -76,6 +92,8 @@
 
 static bool is_scanning;
 static bool ble_enabled;
+static hci_con_handle_t just_works_fallback_con_handle = UNI_BT_CONN_HANDLE_INVALID;
+static bool just_works_fallback_tried;
 
 // Temporal space for SDP in BLE
 static uint8_t hid_descriptor_storage[HID_MAX_DESCRIPTOR_LEN * CONFIG_BLUEPAD32_MAX_DEVICES];
@@ -106,6 +124,18 @@ static void hog_disconnect(hci_con_handle_t con_handle) {
     uint8_t status;
     uni_hid_device_t* device;
 
+    // When device_connection_timeout() fires before HCI_SUBEVENT_LE_CONNECTION_COMPLETE,
+    // d->conn.handle is still UNI_BT_CONN_HANDLE_INVALID (0xffff). Because BTstack's
+    // pending outgoing hci_connection_t (state = SENT_CREATE_CONNECTION) also has
+    // con_handle == 0xffff, gap_get_connection_type(0xffff) returns GAP_CONNECTION_LE.
+    // Calling gap_disconnect(0xffff) sends a bogus HCI_Disconnect(0x0fff) instead of
+    // HCI_LE_Create_Connection_Cancel, leaving a permanent zombie connection in BTstack.
+    if (con_handle == UNI_BT_CONN_HANDLE_INVALID) {
+        gap_connect_cancel();
+        resume_scanning_hint();
+        return;
+    }
+
     device = uni_hid_device_get_instance_for_connection_handle(con_handle);
     if (device && device->hids_cid != 0xffff) {
         status = hids_host_disconnect(device->hids_cid);
@@ -122,7 +152,12 @@ static void hog_disconnect(hci_con_handle_t con_handle) {
     resume_scanning_hint();
 }
 
-static void get_advertisement_data(const uint8_t* adv_data, uint8_t adv_size, uint16_t* appearance, char* name) {
+static void get_advertisement_data(const uint8_t* adv_data,
+                                   uint8_t adv_size,
+                                   uint16_t* appearance,
+                                   char* name,
+                                   uint16_t* out_vid,
+                                   uint16_t* out_pid) {
     ad_context_t context;
 
     for (ad_iterator_init(&context, adv_size, (uint8_t*)adv_data); ad_iterator_has_more(&context);
@@ -159,6 +194,20 @@ static void get_advertisement_data(const uint8_t* adv_data, uint8_t adv_size, ui
                     name[i] = data[i];
                 }
                 name[copy_len] = 0;
+                // Valve Steam Controller 2026 ("Triton") advertises Complete Local Name
+                // "Steam Controller" (exact 16 bytes) and may omit the Appearance AD item.
+                if (data_type == BLUETOOTH_DATA_TYPE_COMPLETE_LOCAL_NAME && size == 16 &&
+                    memcmp(data, "Steam Controller", 16) == 0) {
+                    if (*appearance == 0) {
+                        *appearance = UNI_BT_HID_APPEARANCE_GAMEPAD;
+                    }
+                    if (out_vid && *out_vid == 0) {
+                        *out_vid = UNI_TRITON_VALVE_VID;
+                    }
+                    if (out_pid && *out_pid == 0) {
+                        *out_pid = UNI_TRITON_PID_BLE;
+                    }
+                }
                 break;
             }
             case BLUETOOTH_DATA_TYPE_TX_POWER_LEVEL:
@@ -166,6 +215,18 @@ static void get_advertisement_data(const uint8_t* adv_data, uint8_t adv_size, ui
             case BLUETOOTH_DATA_TYPE_SLAVE_CONNECTION_INTERVAL_RANGE:
                 break;
             case BLUETOOTH_DATA_TYPE_SERVICE_DATA:
+                if (size >= 4 && little_endian_read_16(data, 0) == ORG_BLUETOOTH_SERVICE_HUMAN_INTERFACE_DEVICE &&
+                    little_endian_read_16(data, 2) == UNI_TRITON_PID_BLE) {
+                    if (*appearance == 0) {
+                        *appearance = UNI_BT_HID_APPEARANCE_GAMEPAD;
+                    }
+                    if (out_vid) {
+                        *out_vid = UNI_TRITON_VALVE_VID;
+                    }
+                    if (out_pid) {
+                        *out_pid = UNI_TRITON_PID_BLE;
+                    }
+                }
                 break;
             case BLUETOOTH_DATA_TYPE_PUBLIC_TARGET_ADDRESS:
             case BLUETOOTH_DATA_TYPE_RANDOM_TARGET_ADDRESS:
@@ -181,6 +242,18 @@ static void get_advertisement_data(const uint8_t* adv_data, uint8_t adv_size, ui
             case BLUETOOTH_DATA_TYPE_3D_INFORMATION_DATA:
                 break;
             case BLUETOOTH_DATA_TYPE_MANUFACTURER_SPECIFIC_DATA:  // Manufacturer Specific Data
+                if (size >= 4 && little_endian_read_16(data, 0) == UNI_TRITON_VALVE_VID &&
+                    little_endian_read_16(data, 2) == UNI_TRITON_PID_BLE) {
+                    if (*appearance == 0) {
+                        *appearance = UNI_BT_HID_APPEARANCE_GAMEPAD;
+                    }
+                    if (out_vid) {
+                        *out_vid = UNI_TRITON_VALVE_VID;
+                    }
+                    if (out_pid) {
+                        *out_pid = UNI_TRITON_PID_BLE;
+                    }
+                }
                 break;
             case BLUETOOTH_DATA_TYPE_CLASS_OF_DEVICE:
                 if (size >= 2) {
@@ -208,7 +281,12 @@ static void get_advertisement_data(const uint8_t* adv_data, uint8_t adv_size, ui
     }
 }
 
-static void adv_event_get_data(const uint8_t* packet, uint16_t size, uint16_t* appearance, char* name) {
+static void adv_event_get_data(const uint8_t* packet,
+                               uint16_t size,
+                               uint16_t* appearance,
+                               char* name,
+                               uint16_t* out_vid,
+                               uint16_t* out_pid) {
     const uint8_t* ad_data;
     uint16_t ad_len;
 
@@ -223,7 +301,7 @@ static void adv_event_get_data(const uint8_t* packet, uint16_t size, uint16_t* a
     }
 
     // if (!ad_data_contains_uuid16(ad_len, ad_data, ORG_BLUETOOTH_SERVICE_HUMAN_INTERFACE_DEVICE))
-    get_advertisement_data(ad_data, (uint8_t)ad_len, appearance, name);
+    get_advertisement_data(ad_data, (uint8_t)ad_len, appearance, name, out_vid, out_pid);
 }
 
 static void parse_report(const uint8_t* packet, uint16_t size) {
@@ -395,6 +473,184 @@ static void uni_device_information_packet_handler(uint8_t packet_type,
     uni_bt_le_on_hci_event_gattservice_meta(packet, size);
 }
 
+/* HCI packet handler
+ *
+ * text The SM packet handler receives Security Manager Events required for
+ * pairing. It also receives events generated during Identity Resolving see
+ * Listing SMPacketHandler.
+ */
+static void uni_sm_packet_handler(uint8_t packet_type, uint16_t channel, uint8_t* packet, uint16_t size) {
+    bd_addr_t addr;
+    uni_hid_device_t* device;
+    uint8_t status;
+    uint8_t type;
+    hci_con_handle_t con_handle = UNI_BT_CONN_HANDLE_INVALID;
+    bool request_device_information_query = false;
+
+    ARG_UNUSED(channel);
+    ARG_UNUSED(size);
+
+    if (packet_type != HCI_EVENT_PACKET) {
+        loge("uni_sm_packet_handler: unsupported packet type: %#x\n", packet_type);
+        return;
+    }
+
+    type = hci_event_packet_get_type(packet);
+    switch (type) {
+        case SM_EVENT_JUST_WORKS_REQUEST:
+            logi("Just works requested\n");
+            sm_just_works_confirm(sm_event_just_works_request_get_handle(packet));
+            break;
+        case SM_EVENT_NUMERIC_COMPARISON_REQUEST:
+            logi("Confirming numeric comparison: %" PRIu32 "\n",
+                 sm_event_numeric_comparison_request_get_passkey(packet));
+            sm_numeric_comparison_confirm(sm_event_passkey_display_number_get_handle(packet));
+            break;
+        case SM_EVENT_PASSKEY_DISPLAY_NUMBER:
+            logi("Display Passkey: %" PRIu32 "\n", sm_event_passkey_display_number_get_passkey(packet));
+            break;
+        case SM_EVENT_IDENTITY_RESOLVING_STARTED:
+            logi("SM_EVENT_IDENTITY_RESOLVING_STARTED\n");
+            break;
+        case SM_EVENT_IDENTITY_RESOLVING_FAILED:
+            sm_event_identity_created_get_address(packet, addr);
+            logi("Identity resolving failed for %s\n\n", bd_addr_to_str(addr));
+            break;
+        case SM_EVENT_IDENTITY_RESOLVING_SUCCEEDED:
+            sm_event_identity_resolving_succeeded_get_identity_address(packet, addr);
+            logi("Identity resolved: type %u address %s\n",
+                 sm_event_identity_resolving_succeeded_get_identity_addr_type(packet), bd_addr_to_str(addr));
+            break;
+        case SM_EVENT_PAIRING_STARTED:
+            logi("SM_EVENT_PAIRING_STARTED\n");
+            break;
+        case SM_EVENT_IDENTITY_CREATED:
+            sm_event_identity_created_get_identity_address(packet, addr);
+            logi("Identity created: type %u address %s\n", sm_event_identity_created_get_identity_addr_type(packet),
+                 bd_addr_to_str(addr));
+            break;
+        case SM_EVENT_REENCRYPTION_STARTED:
+            sm_event_reencryption_started_get_address(packet, addr);
+            logi("Bonding information exists for addr type %u, identity addr %s -> start re-encryption\n",
+                 sm_event_reencryption_started_get_addr_type(packet), bd_addr_to_str(addr));
+            break;
+        case SM_EVENT_REENCRYPTION_COMPLETE:
+            con_handle = sm_event_reencryption_complete_get_handle(packet);
+            if (gap_get_role(con_handle) == HCI_ROLE_SLAVE)
+                break;
+            device = uni_hid_device_get_instance_for_connection_handle(con_handle);
+            switch (sm_event_reencryption_complete_get_status(packet)) {
+                case ERROR_CODE_SUCCESS:
+                    logi("Re-encryption complete, success\n");
+                    if (device && uni_hid_parser_switch2_is_device(device)) {
+                        logi("Switch2: re-encryption complete; skipping DIS query\n");
+                    } else {
+                        request_device_information_query = true;
+                    }
+                    break;
+                case ERROR_CODE_CONNECTION_TIMEOUT:
+                    logi("Re-encryption failed, timeout\n");
+                    hog_disconnect(con_handle);
+                    break;
+                case ERROR_CODE_REMOTE_USER_TERMINATED_CONNECTION:
+                    logi("Re-encryption failed, disconnected\n");
+                    hog_disconnect(con_handle);
+                    break;
+                case ERROR_CODE_PIN_OR_KEY_MISSING:
+                    logi("Re-encryption failed, bonding information missing\n\n");
+                    logi("Assuming remote lost bonding information\n");
+                    logi("Deleting local bonding information and start new pairing...\n");
+                    sm_event_reencryption_complete_get_address(packet, addr);
+                    type = sm_event_reencryption_complete_get_addr_type(packet);
+                    gap_delete_bonding(type, addr);
+                    if (device && uni_hid_parser_switch2_is_device(device)) {
+                        sm_set_authentication_requirements(0);
+                    }
+                    sm_request_pairing(sm_event_reencryption_complete_get_handle(packet));
+                    break;
+                default:
+                    break;
+            }
+            break;
+        case SM_EVENT_PAIRING_COMPLETE:
+            con_handle = sm_event_pairing_complete_get_handle(packet);
+            if (gap_get_role(con_handle) == HCI_ROLE_SLAVE)
+                break;
+            sm_event_pairing_complete_get_address(packet, addr);
+            device = uni_hid_device_get_instance_for_address(addr);
+            if (!device) {
+                loge("SM_EVENT_PAIRING_COMPLETE: Invalid device for addr %s\n", bd_addr_to_str(addr));
+                hog_disconnect(con_handle);
+                break;
+            }
+
+            status = sm_event_pairing_complete_get_status(packet);
+            switch (status) {
+                case ERROR_CODE_SUCCESS:
+                    logi("Pairing complete, success\n");
+                    if (just_works_fallback_con_handle == con_handle) {
+                        just_works_fallback_con_handle = UNI_BT_CONN_HANDLE_INVALID;
+                        just_works_fallback_tried = false;
+                    }
+                    if (uni_hid_parser_switch2_is_device(device)) {
+                        logi("Switch2: SMP pairing complete; skipping DIS query\n");
+                    } else {
+                        request_device_information_query = true;
+                    }
+                    break;
+                case ERROR_CODE_CONNECTION_TIMEOUT:
+                    logi("Pairing failed, timeout\n");
+                    break;
+                case ERROR_CODE_REMOTE_USER_TERMINATED_CONNECTION:
+                    logi("Pairing failed, disconnected\n");
+                    break;
+                case ERROR_CODE_AUTHENTICATION_FAILURE: {
+                    uint8_t reason = sm_event_pairing_complete_get_reason(packet);
+                    logi("Pairing failed, reason = %u\n", reason);
+                    if (uni_hid_parser_switch2_is_device(device)) {
+                        logi("Switch2: SMP pairing failed, disconnecting\n");
+                        hog_disconnect(device->conn.handle);
+                        break;
+                    }
+                    if (reason == SM_REASON_AUTHENTHICATION_REQUIREMENTS) {
+                        if (just_works_fallback_con_handle != con_handle || !just_works_fallback_tried) {
+                            just_works_fallback_con_handle = con_handle;
+                            just_works_fallback_tried = true;
+                            logi("Retrying pairing with Just Works (no bonding)\n");
+                            sm_set_authentication_requirements(0);
+                            sm_request_pairing(con_handle);
+                            break;
+                        }
+                        logi("Just Works retry also failed, disconnecting\n");
+                        hog_disconnect(device->conn.handle);
+                    }
+                    break;
+                }
+                default:
+                    loge("Unknown paring status: %#x\n", status);
+                    break;
+            }
+            break;
+
+        default:
+            loge("Unknown SM packet type: %#x\n", type);
+            break;
+    }
+
+    if (request_device_information_query) {
+        if (con_handle == UNI_BT_CONN_HANDLE_INVALID) {
+            // Should not happen.
+            loge("Error: Invalid conn_handle: %d\n", con_handle);
+            return;
+        }
+        logi("Requesting device information\n");
+        status = device_information_service_client_query(con_handle, uni_device_information_packet_handler);
+        if (status != ERROR_CODE_SUCCESS) {
+            loge("Failed to set device information client: %#x\n", status);
+        }
+    }
+}
+
 void uni_bt_le_on_hci_event_gattservice_meta(const uint8_t* packet, uint16_t size) {
     uint8_t code;
     uint8_t status;
@@ -434,6 +690,22 @@ void uni_bt_le_on_hci_event_gattservice_meta(const uint8_t* packet, uint16_t siz
                         break;
                     }
 
+                    // Switch 2 and Steam Controller 2026 ("Triton") use proprietary 128-bit
+                    // BLE GATT services rather than standard HOGP (0x1812). Bypass
+                    // hids_host_connect() and transition directly to the controller's
+                    // parser setup() state machine via uni_hid_device_set_ready().
+                    // Guard uni_hid_device_connect() with !device->conn.connected in case
+                    // an unbonded Switch 2 setup path already marked the device connected.
+                    if (uni_hid_parser_switch2_is_device(device) || uni_hid_parser_steam_triton_is_device(device)) {
+                        uni_hid_device_guess_controller_type_from_pid_vid(device);
+                        if (!device->conn.connected) {
+                            uni_hid_device_connect(device);
+                        }
+                        uni_hid_device_set_ready(device);
+                        resume_scanning_hint();
+                        break;
+                    }
+
                     // Continue - query primary services.
                     logi("Search for HID service, con_handle: %#x\n", con_handle);
                     status = hids_host_connect(con_handle, uni_hids_client_packet_handler, HID_PROTOCOL_MODE_REPORT,
@@ -459,6 +731,17 @@ void uni_bt_le_on_hci_event_gattservice_meta(const uint8_t* packet, uint16_t siz
                     device = uni_hid_device_get_instance_for_connection_handle(con_handle);
                     if (!device) {
                         loge("Invalid device for in GATTSERVICE_SUBEVENT_DEVICE_INFORMATION_DONE");
+                        break;
+                    }
+                    // When DIS is absent or fails (e.g. controller identified via AD
+                    // manufacturer data or name), still bypass HOGP for Switch 2 and Triton.
+                    if (uni_hid_parser_switch2_is_device(device) || uni_hid_parser_steam_triton_is_device(device)) {
+                        uni_hid_device_guess_controller_type_from_pid_vid(device);
+                        if (!device->conn.connected) {
+                            uni_hid_device_connect(device);
+                        }
+                        uni_hid_device_set_ready(device);
+                        resume_scanning_hint();
                         break;
                     }
                     status = hids_host_connect(con_handle, uni_hids_client_packet_handler, HID_PROTOCOL_MODE_REPORT,
@@ -612,150 +895,6 @@ void uni_bt_le_on_hci_event_gattservice_meta(const uint8_t* packet, uint16_t siz
     }
 }
 
-/* HCI packet handler
- *
- * text The SM packet handler receives Security Manager Events required for
- * pairing. It also receives events generated during Identity Resolving see
- * Listing SMPacketHandler.
- */
-static void uni_sm_packet_handler(uint8_t packet_type, uint16_t channel, uint8_t* packet, uint16_t size) {
-    bd_addr_t addr;
-    uni_hid_device_t* device;
-    uint8_t status;
-    uint8_t type;
-    hci_con_handle_t con_handle = UNI_BT_CONN_HANDLE_INVALID;
-    bool request_device_information_query = false;
-
-    ARG_UNUSED(channel);
-    ARG_UNUSED(size);
-
-    if (packet_type != HCI_EVENT_PACKET) {
-        loge("uni_sm_packet_handler: unsupported packet type: %#x\n", packet_type);
-        return;
-    }
-
-    type = hci_event_packet_get_type(packet);
-    switch (type) {
-        case SM_EVENT_JUST_WORKS_REQUEST:
-            logi("Just works requested\n");
-            sm_just_works_confirm(sm_event_just_works_request_get_handle(packet));
-            break;
-        case SM_EVENT_NUMERIC_COMPARISON_REQUEST:
-            logi("Confirming numeric comparison: %" PRIu32 "\n",
-                 sm_event_numeric_comparison_request_get_passkey(packet));
-            sm_numeric_comparison_confirm(sm_event_passkey_display_number_get_handle(packet));
-            break;
-        case SM_EVENT_PASSKEY_DISPLAY_NUMBER:
-            logi("Display Passkey: %" PRIu32 "\n", sm_event_passkey_display_number_get_passkey(packet));
-            break;
-        case SM_EVENT_IDENTITY_RESOLVING_STARTED:
-            logi("SM_EVENT_IDENTITY_RESOLVING_STARTED\n");
-            break;
-        case SM_EVENT_IDENTITY_RESOLVING_FAILED:
-            sm_event_identity_created_get_address(packet, addr);
-            logi("Identity resolving failed for %s\n\n", bd_addr_to_str(addr));
-            break;
-        case SM_EVENT_IDENTITY_RESOLVING_SUCCEEDED:
-            sm_event_identity_resolving_succeeded_get_identity_address(packet, addr);
-            logi("Identity resolved: type %u address %s\n",
-                 sm_event_identity_resolving_succeeded_get_identity_addr_type(packet), bd_addr_to_str(addr));
-            break;
-        case SM_EVENT_PAIRING_STARTED:
-            logi("SM_EVENT_PAIRING_STARTED\n");
-            break;
-        case SM_EVENT_IDENTITY_CREATED:
-            sm_event_identity_created_get_identity_address(packet, addr);
-            logi("Identity created: type %u address %s\n", sm_event_identity_created_get_identity_addr_type(packet),
-                 bd_addr_to_str(addr));
-            break;
-        case SM_EVENT_REENCRYPTION_STARTED:
-            sm_event_reencryption_complete_get_address(packet, addr);
-            logi("Bonding information exists for addr type %u, identity addr %s -> start re-encryption\n",
-                 sm_event_reencryption_started_get_addr_type(packet), bd_addr_to_str(addr));
-            break;
-        case SM_EVENT_REENCRYPTION_COMPLETE:
-            con_handle = sm_event_reencryption_complete_get_handle(packet);
-            switch (sm_event_reencryption_complete_get_status(packet)) {
-                case ERROR_CODE_SUCCESS:
-                    logi("Re-encryption complete, success\n");
-                    request_device_information_query = true;
-                    break;
-                case ERROR_CODE_CONNECTION_TIMEOUT:
-                    logi("Re-encryption failed, timeout\n");
-                    hog_disconnect(con_handle);
-                    break;
-                case ERROR_CODE_REMOTE_USER_TERMINATED_CONNECTION:
-                    logi("Re-encryption failed, disconnected\n");
-                    hog_disconnect(con_handle);
-                    break;
-                case ERROR_CODE_PIN_OR_KEY_MISSING:
-                    logi("Re-encryption failed, bonding information missing\n\n");
-                    logi("Assuming remote lost bonding information\n");
-                    logi("Deleting local bonding information and start new pairing...\n");
-                    sm_event_reencryption_complete_get_address(packet, addr);
-                    type = sm_event_reencryption_started_get_addr_type(packet);
-                    gap_delete_bonding(type, addr);
-                    sm_request_pairing(sm_event_reencryption_complete_get_handle(packet));
-                    break;
-                default:
-                    break;
-            }
-            break;
-        case SM_EVENT_PAIRING_COMPLETE:
-            sm_event_pairing_complete_get_address(packet, addr);
-            device = uni_hid_device_get_instance_for_address(addr);
-            con_handle = sm_event_pairing_complete_get_handle(packet);
-            if (!device) {
-                loge("SM_EVENT_PAIRING_COMPLETE: Invalid device for addr %s\n", bd_addr_to_str(addr));
-                hog_disconnect(con_handle);
-                break;
-            }
-
-            status = sm_event_pairing_complete_get_status(packet);
-            switch (status) {
-                case ERROR_CODE_SUCCESS:
-                    logi("Pairing complete, success\n");
-                    request_device_information_query = true;
-                    break;
-                case ERROR_CODE_CONNECTION_TIMEOUT:
-                    logi("Pairing failed, timeout\n");
-                    break;
-                case ERROR_CODE_REMOTE_USER_TERMINATED_CONNECTION:
-                    logi("Pairing failed, disconnected\n");
-                    break;
-                case ERROR_CODE_AUTHENTICATION_FAILURE:
-                    logi("Pairing failed, reason = %u\n", sm_event_pairing_complete_get_reason(packet));
-                    break;
-                default:
-                    loge("Unknown paring status: %#x\n", status);
-                    break;
-            }
-
-            // TODO: Double check
-            // Do not disconnect. Sometimes it appears as "failure" although
-            // the connection as Ok (???)
-            // hog_disconnect(device->conn.handle);
-            break;
-
-        default:
-            loge("Unknown SM packet type: %#x\n", type);
-            break;
-    }
-
-    if (request_device_information_query) {
-        if (con_handle == UNI_BT_CONN_HANDLE_INVALID) {
-            // Should not happen.
-            loge("Error: Invalid conn_handle: %d\n", con_handle);
-            return;
-        }
-        logi("Requesting device information\n");
-        status = device_information_service_client_query(con_handle, uni_device_information_packet_handler);
-        if (status != ERROR_CODE_SUCCESS) {
-            loge("Failed to set device information client: %#x\n", status);
-        }
-    }
-}
-
 void uni_bt_le_on_hci_event_le_meta(const uint8_t* packet, uint16_t size) {
     uni_hid_device_t* device;
     hci_con_handle_t con_handle;
@@ -769,6 +908,11 @@ void uni_bt_le_on_hci_event_le_meta(const uint8_t* packet, uint16_t size) {
 
     switch (subevent) {
         case HCI_SUBEVENT_LE_CONNECTION_COMPLETE:
+            // Ignore incoming LE peripheral/slave connections (e.g., BLE GATT configuration clients
+            // connecting to uni_bt_service), which are managed by att_server rather than the BLE
+            // central HID host.
+            if (hci_subevent_le_connection_complete_get_role(packet) != HCI_ROLE_MASTER)
+                break;
             status = hci_subevent_le_connection_complete_get_status(packet);
             hci_subevent_le_connection_complete_get_peer_address(packet, event_addr);
             device = uni_hid_device_get_instance_for_address(event_addr);
@@ -789,8 +933,43 @@ void uni_bt_le_on_hci_event_le_meta(const uint8_t* packet, uint16_t size) {
             }
             con_handle = hci_subevent_le_connection_complete_get_connection_handle(packet);
             logi("Using con_handle: %#x\n", con_handle);
+            just_works_fallback_con_handle = con_handle;
+            just_works_fallback_tried = false;
 
             uni_hid_device_set_connection_handle(device, con_handle);
+
+            if (uni_hid_parser_switch2_is_device(device)) {
+                // If the controller advertised in active sync-button pairing mode, purge any
+                // stale host-side LTK bond so the controller executes a fresh 0x15 pairing
+                // handshake before SMP runs.
+                if (uni_hid_parser_switch2_needs_pair(device)) {
+                    gap_delete_bonding(
+                        (bd_addr_type_t)hci_subevent_le_connection_complete_get_peer_address_type(packet), event_addr);
+                }
+                if (uni_hid_parser_switch2_needs_pair(device) || !gap_bonded(con_handle)) {
+                    // Unbonded Switch 2 controllers reject SMP Pairing Requests until the
+                    // proprietary 4-step 0x15 pairing sequence completes over GATT. Enter
+                    // the Switch 2 GATT state machine immediately without calling sm_request_pairing().
+                    uni_hid_parser_switch2_on_le_connected(device);
+                    resume_scanning_hint();
+                } else {
+                    // Bonded Switch 2 reconnect: re-encrypt the link via SMP with auth_req=0;
+                    // HCI_EVENT_ENCRYPTION_CHANGE then triggers uni_hid_parser_switch2_on_encrypted().
+                    sm_set_authentication_requirements(0);
+                    sm_request_pairing(con_handle);
+                }
+                break;
+            }
+
+            // Steam Controller 2026 ("Triton") requires LE Secure Connections + Bonding
+            // before its custom GATT characteristics accept writes/notifications, whereas
+            // legacy BLE controllers (including Steam Controller 2015 "Chell", which
+            // advertises as "SteamController" without a space) use legacy bonding.
+            if (uni_hid_parser_steam_triton_is_device(device) || strcmp(device->name, "Steam Controller") == 0) {
+                sm_set_authentication_requirements(SM_AUTHREQ_SECURE_CONNECTION | SM_AUTHREQ_BONDING);
+            } else {
+                sm_set_authentication_requirements(SM_AUTHREQ_BONDING);
+            }
             sm_request_pairing(con_handle);
 
             // Resume scanning
@@ -818,6 +997,8 @@ void uni_bt_le_on_hci_event_encryption_change(const uint8_t* packet, uint16_t si
     con_handle = hci_event_encryption_change_get_connection_handle(packet);
     if (gap_get_connection_type(con_handle) != GAP_CONNECTION_LE)
         return;
+    if (gap_get_role(con_handle) == HCI_ROLE_SLAVE)
+        return;
 
     device = uni_hid_device_get_instance_for_connection_handle(con_handle);
     if (!device) {
@@ -827,13 +1008,19 @@ void uni_bt_le_on_hci_event_encryption_change(const uint8_t* packet, uint16_t si
     // This event is also triggered by Classic, and might crash the stack.
     // Real case: Connect a Wii, disconnect it, and try re-connection
     if (device->conn.protocol != UNI_BT_CONN_PROTOCOL_BLE)
-        // Abort on non BLE connections
+        // Abort on non-BLE connections.
         return;
 
     logi("Connection encrypted: %u\n", hci_event_encryption_change_get_encryption_enabled(packet));
     if (hci_event_encryption_change_get_encryption_enabled(packet) == 0) {
         logi("Encryption failed -> abort\n");
         hog_disconnect(con_handle);
+        return;
+    }
+
+    if (uni_hid_parser_switch2_is_device(device)) {
+        uni_hid_parser_switch2_on_encrypted(device);
+        resume_scanning_hint();
     }
 }
 
@@ -842,13 +1029,22 @@ void uni_bt_le_on_gap_event_advertising_report(const uint8_t* packet, uint16_t s
     bd_addr_type_t addr_type;
     uint16_t appearance;
     uint16_t cod;
+    uint16_t adv_vid;
+    uint16_t adv_pid;
     uint8_t rssi;
     char name[64];
 
     appearance = 0;
+    adv_vid = 0;
+    adv_pid = 0;
     name[0] = 0;
 
     if (size < 12) {
+        return;
+    }
+
+    if (uni_hid_parser_switch2_does_packet_match(packet, size)) {
+        (void)uni_bt_le_switch2_handle_advertisement(packet, size);
         return;
     }
 
@@ -858,7 +1054,7 @@ void uni_bt_le_on_gap_event_advertising_report(const uint8_t* packet, uint16_t s
         return;
     }
 
-    adv_event_get_data(packet, size, &appearance, name);
+    adv_event_get_data(packet, size, &appearance, name, &adv_vid, &adv_pid);
 
     if (appearance != UNI_BT_HID_APPEARANCE_GAMEPAD && appearance != UNI_BT_HID_APPEARANCE_JOYSTICK &&
         appearance != UNI_BT_HID_APPEARANCE_MOUSE && appearance != UNI_BT_HID_APPEARANCE_KEYBOARD) {
@@ -910,6 +1106,12 @@ void uni_bt_le_on_gap_event_advertising_report(const uint8_t* packet, uint16_t s
     uni_bt_conn_set_state(&d->conn, UNI_BT_CONN_STATE_DEVICE_DISCOVERED);
     d->conn.rssi = rssi;
 
+    if (adv_vid != 0 && adv_pid != 0) {
+        uni_hid_device_set_vendor_id(d, adv_vid);
+        uni_hid_device_set_product_id(d, adv_pid);
+        uni_hid_device_guess_controller_type_from_pid_vid(d);
+    }
+
     hog_connect(addr, addr_type);
 }
 
@@ -917,6 +1119,9 @@ void uni_bt_le_on_hci_disconnection_complete(uint16_t channel, const uint8_t* pa
     ARG_UNUSED(channel);
     ARG_UNUSED(packet);
     ARG_UNUSED(size);
+
+    just_works_fallback_con_handle = UNI_BT_CONN_HANDLE_INVALID;
+    just_works_fallback_tried = false;
 
     resume_scanning_hint();
 }

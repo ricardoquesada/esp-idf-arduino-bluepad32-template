@@ -6,7 +6,7 @@
 
 #include <math.h>
 #include <stdint.h>
-#include <time.h>
+#include <stdio.h>
 
 #include "controller/uni_controller.h"
 #include "hid_usage.h"
@@ -28,6 +28,7 @@ typedef struct __attribute((packed)) tank_mouse_input_report {
 typedef struct {
     float scale;
 } mouse_instance_t;
+
 _Static_assert(sizeof(mouse_instance_t) < HID_DEVICE_MAX_PARSER_DATA, "Mouse intance too big");
 
 struct mouse_resolution {
@@ -277,11 +278,11 @@ void uni_hid_parser_mouse_parse_usage(uni_hid_device_t* d,
     }
 }
 
-void uni_hid_parser_mouse_device_dump(struct uni_hid_device_s* d) {
-    char buf[48];
-
-    mouse_instance_t* ins = get_mouse_instance(d);
-    // ets_printf() doesn't support "%f"
-    sprintf(buf, "\tmouse: scale=%f\n", ins->scale);
-    logi("%s", buf);
+// Formats the active mouse delta sensitivity multiplier (`ins->scale`) configured per
+// VID/PID in `uni_hid_parser_mouse_setup()` using bounded `snprintf`.
+int uni_hid_parser_mouse_device_extra_info(const struct uni_hid_device_s* d, char* buf, size_t len) {
+    if (!d || !buf || len == 0)
+        return -1;
+    const mouse_instance_t* ins = (const mouse_instance_t*)&d->parser_data[0];
+    return snprintf(buf, len, "scale=%f", (double)ins->scale);
 }

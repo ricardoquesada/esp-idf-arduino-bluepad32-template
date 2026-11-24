@@ -1,56 +1,69 @@
+// Bluepad32 BLE GATT Profile Definition
+// Primary Service UUID: 4627C4A4-AC00-46B9-B688-AFC5C1BF7F63
+// Characteristics are numbered contiguously from AC01 through AC10.
+
 PRIMARY_SERVICE, GAP_SERVICE
-CHARACTERISTIC, GAP_DEVICE_NAME, READ, "Bluepad32"
+CHARACTERISTIC, GAP_DEVICE_NAME, READ | DYNAMIC,
 
 PRIMARY_SERVICE, GATT_SERVICE
+CHARACTERISTIC, GATT_SERVICE_CHANGED, READ | INDICATE,
 CHARACTERISTIC, GATT_DATABASE_HASH, READ,
 
 // Bluepad32 Service
 PRIMARY_SERVICE, 4627C4A4-AC00-46B9-B688-AFC5C1BF7F63
 
 // Bluepad32 Characteristics
-// Bluepad32 version
+// AC01: Firmware version string (UTF-8, no NUL terminator)
 CHARACTERISTIC, 4627C4A4-AC01-46B9-B688-AFC5C1BF7F63, READ | DYNAMIC
 
-// Max supported connections
+// AC02: Max supported concurrent controller connections (uint8_t)
 CHARACTERISTIC, 4627C4A4-AC02-46B9-B688-AFC5C1BF7F63, READ | DYNAMIC
 
-// Whether to enable BLE connections
+// AC03: Whether BLE controller connections are enabled (uint8_t: 0=disabled, 1=enabled)
 CHARACTERISTIC, 4627C4A4-AC03-46B9-B688-AFC5C1BF7F63, READ | WRITE | DYNAMIC
 
-// Scan for new connections
+// AC04: Scan / pair new controllers (uint8_t: 0=stop scanning, 1=start scanning)
 CHARACTERISTIC, 4627C4A4-AC04-46B9-B688-AFC5C1BF7F63, READ | WRITE | DYNAMIC
 
-// List of connected devices. Returns all connected devices at once.
-CHARACTERISTIC, 4627C4A4-AC05-46B9-B688-AFC5C1BF7F63, READ | DYNAMIC
+// AC05: Connected controllers (N * 16-byte little-endian compact_device_t records;
+// Read returns all slots; Notify pushes full table when MTU >= 67 or 1 slot when MTU == 23)
+CHARACTERISTIC, 4627C4A4-AC05-46B9-B688-AFC5C1BF7F63, READ | NOTIFY | DYNAMIC
 
-// Notify all connected devices, only when there is a change, one at the time.
-// Ideally it should be merged with the previous one, but don't know how to increase
-// the MTU for the notify package.
-CHARACTERISTIC, 4627C4A4-AC06-46B9-B688-AFC5C1BF7F63, NOTIFY | DYNAMIC
+// AC06: Controller button mappings preset (Read: uint8_t 0=Xbox, 1=Nintendo Switch, 2=Custom;
+// Write: 1-byte preset [0..2] or 29-byte atomic custom update [2, ...28-byte uni_gamepad_mappings_t...])
+CHARACTERISTIC, 4627C4A4-AC06-46B9-B688-AFC5C1BF7F63, READ | WRITE | DYNAMIC
 
-// Mappings: Nintendo or Xbox: A,B,X,Y vs B,A,Y,X
+// AC07: Whether Bluetooth MAC allowlist enforcement is enabled (uint8_t: 0=disabled, 1=enabled)
 CHARACTERISTIC, 4627C4A4-AC07-46B9-B688-AFC5C1BF7F63, READ | WRITE | DYNAMIC
 
-// Whether to enable Allowlist in connections
+// AC08: Allowlist MAC addresses (K * 6-byte bd_addr_t entries; Read returns non-zero entries,
+// Write atomically replaces the allowlist)
 CHARACTERISTIC, 4627C4A4-AC08-46B9-B688-AFC5C1BF7F63, READ | WRITE | DYNAMIC
 
-// List of addresses in the allowlist.
+// AC09: Whether virtual child devices (e.g., touchpad mouse) are enabled (uint8_t: 0=disabled, 1=enabled)
 CHARACTERISTIC, 4627C4A4-AC09-46B9-B688-AFC5C1BF7F63, READ | WRITE | DYNAMIC
 
-// Whether to enable Virtual Devices
-CHARACTERISTIC, 4627C4A4-AC0A-46B9-B688-AFC5C1BF7F63, READ | WRITE | DYNAMIC
+// AC0A: Disconnect and delete the controller at slot idx (uint8_t: 0..MAX_DEVICES-1)
+CHARACTERISTIC, 4627C4A4-AC0A-46B9-B688-AFC5C1BF7F63, WRITE | DYNAMIC
 
-// Disconnect a device
+// AC0B: Delete all stored Bluetooth BR/EDR and BLE bond keys (uint8_t: 1=delete)
 CHARACTERISTIC, 4627C4A4-AC0B-46B9-B688-AFC5C1BF7F63, WRITE | DYNAMIC
 
-// Delete stored Bluetooth bond keys
+// AC0C: Reset / reboot the Bluepad32 device immediately (uint8_t: 1=reboot)
 CHARACTERISTIC, 4627C4A4-AC0C-46B9-B688-AFC5C1BF7F63, WRITE | DYNAMIC
 
-// Reset device. DEBUG Only
-CHARACTERISTIC, 4627C4A4-AC0D-46B9-B688-AFC5C1BF7F63, WRITE | DYNAMIC
+// AC0D: BLE service advertised device name (UTF-8, 1..29 bytes, no NUL terminator)
+CHARACTERISTIC, 4627C4A4-AC0D-46B9-B688-AFC5C1BF7F63, READ | WRITE | DYNAMIC,
 
-// add Battery Service
-#import <battery_service.gatt>
+// AC0E: BLE service password authentication gate
+// Read returns uint8_t: 0=open (no password), 1=password required (locked), 2=authenticated (unlocked)
+// Write submits UTF-8 password (1..31 bytes) to authenticate the current BLE connection
+CHARACTERISTIC, 4627C4A4-AC0E-46B9-B688-AFC5C1BF7F63, READ | WRITE | DYNAMIC,
 
-// add Device ID Service
-#import <device_information_service.gatt>
+// AC0F: Custom controller button/axis remapping table (28-byte packed uni_gamepad_mappings_t:
+// offsets 0..3 dpad, 4..13 buttons, 14..17 misc buttons, 18..21 axes, 22..25 axis inversions, 26..27 pedals;
+// Write validates all 28 bytes via uni_gamepad_mappings_is_valid() and promotes AC06 to Custom [2])
+CHARACTERISTIC, 4627C4A4-AC0F-46B9-B688-AFC5C1BF7F63, READ | WRITE | DYNAMIC,
+
+// AC10: Allowed HID device types bitmask (uint8_t: BIT(0)=Gamepad/Joystick, BIT(1)=Mouse, BIT(2)=Keyboard; Default: 0x07)
+CHARACTERISTIC, 4627C4A4-AC10-46B9-B688-AFC5C1BF7F63, READ | WRITE | DYNAMIC,

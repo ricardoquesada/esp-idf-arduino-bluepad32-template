@@ -16,15 +16,18 @@
 #include "bt/uni_bt.h"
 #include "bt/uni_bt_allowlist.h"
 #include "bt/uni_bt_le.h"
+#include "bt/uni_bt_service.h"
 #include "controller/uni_balance_board.h"
 #include "platform/uni_platform.h"
 #include "uni_common.h"
 #include "uni_gpio.h"
+#include "uni_hid_device.h"
 #include "uni_log.h"
 #include "uni_mouse_quadrature.h"
 #include "uni_property.h"
 #include "uni_virtual_device.h"
 
+#ifdef CONFIG_BLUEPAD32_USB_CONSOLE_ENABLE
 static const char* TAG = "console";
 #define PROMPT_STR "bp32"
 
@@ -83,11 +86,30 @@ static struct {
 } virtual_device_enable_args;
 
 static struct {
+    struct arg_int* types;
+    struct arg_end* end;
+} hid_allow_types_args;
+
+static struct {
+    struct arg_int* enabled;
+    struct arg_end* end;
+} ble_service_enable_args;
+
+static struct {
+    struct arg_str* name;
+    struct arg_end* end;
+} ble_service_name_args;
+
+static struct {
+    struct arg_str* password;
+    struct arg_end* end;
+} ble_service_password_args;
+
+static struct {
     struct arg_str* prop;
     struct arg_end* end;
 } getprop_args;
 
-#ifdef CONFIG_BLUEPAD32_USB_CONSOLE_ENABLE
 // Balance Board CLI commands are hosted in the ESP32 console module so that
 // controller/uni_balance_board.c does not depend on ESP-IDF <esp_console.h> / <argtable3/argtable3.h>.
 static struct {
@@ -133,40 +155,6 @@ static int cmd_bb_fire_threshold(int argc, char** argv) {
     logi("New Balance Board Fire threshold: %d\n", threshold);
     return 0;
 }
-#endif  // CONFIG_BLUEPAD32_USB_CONSOLE_ENABLE
-
-void uni_balance_board_register_cmds(void) {
-#ifdef CONFIG_BLUEPAD32_USB_CONSOLE_ENABLE
-    bb_move_threshold_args.value = arg_int1(NULL, NULL, "<threshold>", "balance board 'move weight' threshold");
-    bb_move_threshold_args.end = arg_end(2);
-
-    bb_fire_threshold_args.value = arg_int1(NULL, NULL, "<threshold>", "balance board 'fire weight' threshold");
-    bb_fire_threshold_args.end = arg_end(2);
-
-    const esp_console_cmd_t bb_move_threshold = {
-        .command = "bb_move_threshold",
-        .help =
-            "Get/Set the Balance Board 'Move Weight' threshold\n"
-            "Default: 1500",  // BB_MOVE_THRESHOLD_DEFAULT
-        .hint = NULL,
-        .func = &cmd_bb_move_threshold,
-        .argtable = &bb_move_threshold_args,
-    };
-
-    const esp_console_cmd_t bb_fire_threshold = {
-        .command = "bb_fire_threshold",
-        .help =
-            "Get/Set the Balance Board 'Fire Weight' threshold\n"
-            "Default: 5000",  // BB_FIRE_THRESHOLD_DEFAULT
-        .hint = NULL,
-        .func = &cmd_bb_fire_threshold,
-        .argtable = &bb_fire_threshold_args,
-    };
-
-    ESP_ERROR_CHECK(esp_console_cmd_register(&bb_move_threshold));
-    ESP_ERROR_CHECK(esp_console_cmd_register(&bb_fire_threshold));
-#endif  // CONFIG_BLUEPAD32_USB_CONSOLE_ENABLE
-}
 
 static int list_devices(int argc, char** argv) {
     // FIXME: Should not belong to "bluetooth"
@@ -188,8 +176,6 @@ static void print_mouse_scale(void) {
 }
 
 static int mouse_scale(int argc, char** argv) {
-    float scale;
-
     int nerrors = arg_parse(argc, argv, (void**)&mouse_scale_args);
     if (nerrors != 0) {
         arg_print_errors(stderr, mouse_scale_args.end, argv[0]);
@@ -199,15 +185,13 @@ static int mouse_scale(int argc, char** argv) {
         return 0;
     }
 
-    scale = mouse_scale_args.value->dval[0];
+    float scale = mouse_scale_args.value->dval[0];
     uni_mouse_quadrature_set_scale_factor(scale);
     logi("Done\n");
     return 0;
 }
 
 static int set_gap_security_level(int argc, char** argv) {
-    int gap;
-
     int nerrors = arg_parse(argc, argv, (void**)&gap_security_level_args);
     if (nerrors != 0) {
         arg_print_errors(stderr, gap_security_level_args.end, argv[0]);
@@ -218,7 +202,7 @@ static int set_gap_security_level(int argc, char** argv) {
         return 0;
     }
 
-    gap = gap_security_level_args.value->ival[0];
+    int gap = gap_security_level_args.value->ival[0];
     uni_bt_set_gap_security_level(gap);
     logi("Done. Restart required. Type 'restart' + Enter\n");
     return 0;
@@ -232,8 +216,6 @@ static void print_gap_periodic_inquiry(void) {
 }
 
 static int gap_periodic_inquiry(int argc, char** argv) {
-    int min, max, len;
-
     int nerrors = arg_parse(argc, argv, (void**)&gap_periodic_inquiry_args);
     if (nerrors != 0) {
         arg_print_errors(stderr, gap_periodic_inquiry_args.end, argv[0]);
@@ -243,9 +225,9 @@ static int gap_periodic_inquiry(int argc, char** argv) {
         return 0;
     }
 
-    max = gap_periodic_inquiry_args.max->ival[0];
-    min = gap_periodic_inquiry_args.min->ival[0];
-    len = gap_periodic_inquiry_args.len->ival[0];
+    int max = gap_periodic_inquiry_args.max->ival[0];
+    int min = gap_periodic_inquiry_args.min->ival[0];
+    int len = gap_periodic_inquiry_args.len->ival[0];
     uni_bt_set_gap_max_periodic_length(max);
     uni_bt_set_gap_min_periodic_length(min);
     uni_bt_set_gap_inquiry_length(len);
@@ -287,8 +269,6 @@ static int scan_and_autoconnect(int argc, char** argv) {
 }
 
 static int ble_enable(int argc, char** argv) {
-    int enabled;
-
     int nerrors = arg_parse(argc, argv, (void**)&ble_enable_args);
     if (nerrors != 0) {
         arg_print_errors(stderr, ble_enable_args.end, argv[0]);
@@ -298,7 +278,7 @@ static int ble_enable(int argc, char** argv) {
         return 0;
     }
 
-    enabled = ble_enable_args.enabled->ival[0];
+    int enabled = ble_enable_args.enabled->ival[0];
     uni_bt_le_set_enabled(!!enabled);
     logi("Done. Restart required. Type 'restart' + Enter\n");
     return 0;
@@ -412,6 +392,90 @@ static int virtual_device_enable(int argc, char** argv) {
     return 0;
 }
 
+/**
+ * @brief ESP32 console handler for `hid_allow_types [<0..7>]`.
+ *
+ * When invoked without arguments, logs the current `uni_hid_device_get_allowed_types()`
+ * bitmask and per-category breakdown (e.g., `Allowed HID device types: 0x07 (gamepad=1, mouse=1, keyboard=1)`)
+ * and returns `0`. When invoked with an integer `<0..7>`, validates that no reserved upper bits
+ * are set and persists the new filter via `uni_hid_device_set_allowed_types()`.
+ */
+static int set_hid_allow_types(int argc, char** argv) {
+    int nerrors = arg_parse(argc, argv, (void**)&hid_allow_types_args);
+    if (nerrors != 0) {
+        arg_print_errors(stderr, hid_allow_types_args.end, argv[0]);
+
+        // Don't treat it as error, just report the current value
+        uint8_t types = uni_hid_device_get_allowed_types();
+        logi("Allowed HID device types: 0x%02x (gamepad=%d, mouse=%d, keyboard=%d)\n", types,
+             !!(types & UNI_HID_DEVICE_TYPE_GAMEPAD), !!(types & UNI_HID_DEVICE_TYPE_MOUSE),
+             !!(types & UNI_HID_DEVICE_TYPE_KEYBOARD));
+        return 0;
+    }
+
+    int types = hid_allow_types_args.types->ival[0];
+    if (types < 0 || (types & ~UNI_HID_DEVICE_TYPE_ALL) != 0) {
+        loge("Invalid HID device types bitmask: %d (valid range: 0..7)\n", types);
+        return 1;
+    }
+    uni_hid_device_set_allowed_types((uint8_t)types);
+    return 0;
+}
+
+static int ble_service_enable(int argc, char** argv) {
+    int enabled;
+
+    int nerrors = arg_parse(argc, argv, (void**)&ble_service_enable_args);
+    if (nerrors != 0) {
+        arg_print_errors(stderr, ble_service_enable_args.end, argv[0]);
+
+        // Don't treat it as error, just report the current value
+        logi("BLE Service: %s\n", uni_bt_service_is_enabled() ? "Enabled" : "Disabled");
+        return 0;
+    }
+
+    enabled = ble_service_enable_args.enabled->ival[0];
+    uni_bt_service_set_enabled(!!enabled);
+    return 0;
+}
+
+static int ble_service_name(int argc, char** argv) {
+    int nerrors = arg_parse(argc, argv, (void**)&ble_service_name_args);
+    if (nerrors != 0) {
+        arg_print_errors(stderr, ble_service_name_args.end, argv[0]);
+
+        // Don't treat it as error, just report the current value
+        logi("BLE Service Name: '%s'\n", uni_bt_service_get_name());
+        return 0;
+    }
+
+    uni_bt_service_set_name(ble_service_name_args.name->sval[0]);
+    logi("BLE Service Name set to: '%s'\n", uni_bt_service_get_name());
+    return 0;
+}
+
+static int ble_service_password(int argc, char** argv) {
+    int nerrors = arg_parse(argc, argv, (void**)&ble_service_password_args);
+    if (nerrors != 0) {
+        arg_print_errors(stderr, ble_service_password_args.end, argv[0]);
+
+        // Don't treat it as error, just report the current status
+        logi("BLE Service Password: %s\n",
+             uni_bt_service_is_password_required() ? "Set (Protected)" : "<empty> (Open)");
+        return 0;
+    }
+
+    const char* pass = ble_service_password_args.password->sval[0];
+    if (pass[0] == '\0' || strcmp(pass, "none") == 0 || strcmp(pass, "clear") == 0) {
+        uni_bt_service_set_password("");
+        logi("BLE Service Password cleared (Open)\n");
+    } else {
+        uni_bt_service_set_password(pass);
+        logi("BLE Service Password updated\n");
+    }
+    return 0;
+}
+
 static int getprop(int argc, char** argv) {
     int nerrors = arg_parse(argc, argv, (void**)&getprop_args);
     if (nerrors != 0) {
@@ -425,19 +489,11 @@ static int getprop(int argc, char** argv) {
     if (!getprop_args.prop->sval[0])
         return -1;
 
-    for (int i = 0; i < UNI_PROPERTY_IDX_COUNT; i++) {
-        const uni_property_t* p = uni_property_get_property_by_name(getprop_args.prop->sval[0]);
-        if (!p)
-            continue;
-        if (strcmp(p->name, getprop_args.prop->sval[0]) == 0) {
-            uni_property_dump_property(p);
-            break;
-        }
-    }
+    const uni_property_t* p = uni_property_get_property_by_name(getprop_args.prop->sval[0]);
+    if (p)
+        uni_property_dump_property(p);
     return 0;
 }
-
-#ifdef CONFIG_BLUEPAD32_USB_CONSOLE_ENABLE
 
 static void register_bluepad32(void) {
     mouse_scale_args.value = arg_dbl1(NULL, NULL, "<value>", "Global mouse scale factor. Higher means faster");
@@ -473,6 +529,21 @@ static void register_bluepad32(void) {
 
     virtual_device_enable_args.enabled = arg_int1(NULL, NULL, "<0 | 1>", "Whether virtual devices are allowed");
     virtual_device_enable_args.end = arg_end(2);
+
+    hid_allow_types_args.types = arg_int1(NULL, NULL, "<0..7>", "bitmask: 1=Gamepad, 2=Mouse, 4=Keyboard (7=All)");
+    hid_allow_types_args.end = arg_end(2);
+
+    ble_service_enable_args.enabled =
+        arg_int1(NULL, NULL, "<0 | 1>", "Whether the BLE configuration service is enabled");
+    ble_service_enable_args.end = arg_end(2);
+
+    ble_service_name_args.name =
+        arg_str1(NULL, NULL, "<name>", "BLE service advertised device name (1..29 UTF-8 bytes)");
+    ble_service_name_args.end = arg_end(2);
+
+    ble_service_password_args.password =
+        arg_str1(NULL, NULL, "<password>", "BLE service password (1..31 UTF-8 bytes, or 'none' to clear)");
+    ble_service_password_args.end = arg_end(2);
 
     getprop_args.prop = arg_str1(NULL, NULL, "<property_name>", "Return property value");
     getprop_args.end = arg_end(2);
@@ -601,6 +672,38 @@ static void register_bluepad32(void) {
         .argtable = &virtual_device_enable_args,
     };
 
+    const esp_console_cmd_t cmd_hid_allow_types = {
+        .command = "hid_allow_types",
+        .help = "Get/Set allowed HID device types bitmask (1=Gamepad, 2=Mouse, 4=Keyboard, 7=All)",
+        .hint = NULL,
+        .func = &set_hid_allow_types,
+        .argtable = &hid_allow_types_args,
+    };
+
+    const esp_console_cmd_t cmd_ble_service_enable = {
+        .command = "ble_service_enable",
+        .help = "Enables/Disables BLE configuration service",
+        .hint = NULL,
+        .func = &ble_service_enable,
+        .argtable = &ble_service_enable_args,
+    };
+
+    const esp_console_cmd_t cmd_ble_service_name = {
+        .command = "ble_service_name",
+        .help = "Get/Set BLE service advertised device name (max 29 bytes)",
+        .hint = NULL,
+        .func = &ble_service_name,
+        .argtable = &ble_service_name_args,
+    };
+
+    const esp_console_cmd_t cmd_ble_service_password = {
+        .command = "ble_service_password",
+        .help = "Get/Set BLE service password (max 31 bytes, or 'none' to clear)",
+        .hint = NULL,
+        .func = &ble_service_password,
+        .argtable = &ble_service_password_args,
+    };
+
     const esp_console_cmd_t cmd_getprop = {
         .command = "getprop",
         .help = "Get property or all properties",
@@ -624,9 +727,46 @@ static void register_bluepad32(void) {
     ESP_ERROR_CHECK(esp_console_cmd_register(&cmd_allowlist_enable));
     ESP_ERROR_CHECK(esp_console_cmd_register(&cmd_mouse_scale));
     ESP_ERROR_CHECK(esp_console_cmd_register(&cmd_virtual_device_enable));
+    ESP_ERROR_CHECK(esp_console_cmd_register(&cmd_hid_allow_types));
+    ESP_ERROR_CHECK(esp_console_cmd_register(&cmd_ble_service_enable));
+    ESP_ERROR_CHECK(esp_console_cmd_register(&cmd_ble_service_name));
+    ESP_ERROR_CHECK(esp_console_cmd_register(&cmd_ble_service_password));
     ESP_ERROR_CHECK(esp_console_cmd_register(&cmd_getprop));
 }
 #endif  // CONFIG_BLUEPAD32_USB_CONSOLE_ENABLE
+
+void uni_balance_board_register_cmds(void) {
+#ifdef CONFIG_BLUEPAD32_USB_CONSOLE_ENABLE
+    bb_move_threshold_args.value = arg_int1(NULL, NULL, "<threshold>", "balance board 'move weight' threshold");
+    bb_move_threshold_args.end = arg_end(2);
+
+    bb_fire_threshold_args.value = arg_int1(NULL, NULL, "<threshold>", "balance board 'fire weight' threshold");
+    bb_fire_threshold_args.end = arg_end(2);
+
+    const esp_console_cmd_t bb_move_threshold = {
+        .command = "bb_move_threshold",
+        .help =
+            "Get/Set the Balance Board 'Move Weight' threshold\n"
+            "Default: 1500",  // BB_MOVE_THRESHOLD_DEFAULT
+        .hint = NULL,
+        .func = &cmd_bb_move_threshold,
+        .argtable = &bb_move_threshold_args,
+    };
+
+    const esp_console_cmd_t bb_fire_threshold = {
+        .command = "bb_fire_threshold",
+        .help =
+            "Get/Set the Balance Board 'Fire Weight' threshold\n"
+            "Default: 5000",  // BB_FIRE_THRESHOLD_DEFAULT
+        .hint = NULL,
+        .func = &cmd_bb_fire_threshold,
+        .argtable = &bb_fire_threshold_args,
+    };
+
+    ESP_ERROR_CHECK(esp_console_cmd_register(&bb_move_threshold));
+    ESP_ERROR_CHECK(esp_console_cmd_register(&bb_fire_threshold));
+#endif  // CONFIG_BLUEPAD32_USB_CONSOLE_ENABLE
+}
 
 void uni_console_init(void) {
 #ifdef CONFIG_BLUEPAD32_USB_CONSOLE_ENABLE

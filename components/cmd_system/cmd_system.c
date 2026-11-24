@@ -8,6 +8,25 @@
 */
 
 #include "cmd_system.h"
+
+#include <ctype.h>
+#include <inttypes.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+
+#include <argtable3/argtable3.h>
+#include <driver/rtc_io.h>
+#include <driver/uart.h>
+#include <driver/gpio.h>
+#include <esp_chip_info.h>
+#include <esp_console.h>
+#include <esp_flash.h>
+#include <esp_log.h>
+#include <esp_sleep.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+
 #include "sdkconfig.h"
 
 void register_system(void) {

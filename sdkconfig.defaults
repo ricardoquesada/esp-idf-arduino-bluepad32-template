@@ -67,6 +67,8 @@ CONFIG_ARDUINO_SELECTIVE_BLE=n
 CONFIG_ARDUINO_SELECTIVE_BluetoothSerial=n
 # Complains about missing ESP-SR header when compiling on esp32-s3. Temporary disabled
 CONFIG_ARDUINO_SELECTIVE_ESP_SR=n
+# Fails to compile with esp_rainmaker >= 2.3.0 (missing local_only initializer in arduino-esp32 4.0.0 RMaker.h).
+CONFIG_ARDUINO_SELECTIVE_RainMaker=n
 # Cannot disable SimpleBLE since it is included from WiFiProv.cpp
 #CONFIG_ARDUINO_SELECTIVE_SimpleBLE=n
 
